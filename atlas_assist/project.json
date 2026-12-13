@@ -1,0 +1,10 @@
+{
+  "project": "tallystick",
+  "sources": [
+    "README.md",
+    "docs/agent-interface.md",
+    "docs/settlement-semantics.md",
+    "docs/batch-simulator.md"
+  ],
+  "sample_query": "closure correction"
+}
