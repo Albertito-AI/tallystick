@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tallystick.crypto import (SigningKey, canonical_json, inclusion_proof,
                               merkle_root, verify_bundle, verify_inclusion,
@@ -208,6 +209,61 @@ class LedgerTests(unittest.TestCase):
         audit = self.ledger.verify(self.key.public_key_hex)
         self.assertFalse(audit["valid"])
         self.assertIn("signature:1", audit["errors"])
+
+    def test_verify_uses_one_committed_snapshot_during_a_concurrent_append(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ledger.sqlite3"
+            with Ledger(path, self.key, sources()) as reader, Ledger(path, self.key, sources()) as writer:
+                first = fact()
+                reader.append_fact(first, "one", recorded_at=TIME)
+                original_root = reader.checkpoint()["root_hash"]
+                read_entries = reader.entries
+
+                def read_then_append():
+                    entries = read_entries()
+                    corrected = revision(first, value=0, reason="Synthetic correction")
+                    writer.append_fact(corrected, "two", recorded_at=corrected["received_at"])
+                    return entries
+
+                # Two SQLite connections, no sleep or scheduling assumption.
+                with patch.object(reader, "entries", side_effect=read_then_append) as patched:
+                    audit = reader.verify(self.key.public_key_hex)
+                    patched.assert_called_once_with()
+                self.assertTrue(audit["valid"], audit["errors"])
+                self.assertEqual(audit["entries"], 1)
+                self.assertEqual(audit["root_hash"], original_root)
+                next_audit = reader.verify(self.key.public_key_hex)
+                self.assertTrue(next_audit["valid"], next_audit["errors"])
+                self.assertEqual(next_audit["entries"], 2)
+                self.assertNotEqual(next_audit["root_hash"], original_root)
+
+    def test_verify_releases_snapshot_before_signature_checks(self):
+        self.append(fact())
+
+        def verify_after_read(*args):
+            self.assertFalse(self.ledger._conn.in_transaction)
+            return verify_signature(*args)
+
+        with patch("tallystick.ledger.verify_signature", side_effect=verify_after_read) as checked:
+            audit = self.ledger.verify(self.key.public_key_hex)
+        checked.assert_called_once()
+        self.assertTrue(audit["valid"], audit["errors"])
+
+    def test_verify_still_detects_inconsistent_derived_records(self):
+        self.append(fact())
+        self.ledger._conn.execute("DELETE FROM heads")
+        audit = self.ledger.verify(self.key.public_key_hex)
+        self.assertFalse(audit["valid"])
+        self.assertIn("derived_heads_mismatch", audit["errors"])
+        self.assertFalse(self.ledger._conn.in_transaction)
+
+    def test_verify_releases_read_transaction_after_snapshot_error(self):
+        with patch.object(self.ledger, "entries", side_effect=ValueError("synthetic read failure")):
+            audit = self.ledger.verify(self.key.public_key_hex)
+        self.assertFalse(audit["valid"])
+        self.assertFalse(self.ledger._conn.in_transaction)
+        self.append(fact())
+        self.assertTrue(self.ledger.verify(self.key.public_key_hex)["valid"])
 
     def test_reopen_requires_same_key_and_registry(self):
         with tempfile.TemporaryDirectory() as directory:
