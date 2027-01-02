@@ -232,11 +232,23 @@ class Ledger:
                     "checkpoint": self._checkpoint_for(entries)}
 
     def verify(self, trusted_public_key_hex: str) -> dict:
-        """Audit current entries and derived idempotency/head records with a pinned key."""
+        """Audit entries and derived records from one committed snapshot with a pinned key."""
         errors: list[str] = []
         with self._lock:
             try:
-                entries = self.entries()
+                # A process-local lock does not exclude another connection's
+                # writes. Copy all audit inputs from one SQLite read snapshot,
+                # then release it before the potentially expensive signature checks.
+                self._conn.execute("BEGIN")
+                try:
+                    entries = self.entries()
+                    actual_heads = {row[0]: (row[1], row[2]) for row in self._conn.execute(
+                        "SELECT observation_id,fact_id,sequence FROM heads")}
+                    actual_requests = {row[0]: (row[1], row[2]) for row in self._conn.execute(
+                        "SELECT idempotency_key,request_hash,sequence FROM requests")}
+                    rows = list(self._conn.execute("SELECT sequence,entry_hash FROM entries ORDER BY sequence"))
+                finally:
+                    self._conn.execute("ROLLBACK")
                 if trusted_public_key_hex != self.signer.public_key_hex:
                     errors.append("trusted_key_mismatch")
                 previous_hash, previous_time = "0" * 64, None
@@ -283,15 +295,10 @@ class Ledger:
                         facts.append(fact)
                         expected_heads[fact["observation_id"]] = (fact["fact_id"], expected_sequence)
                 active_snapshot(facts)
-                actual_heads = {row[0]: (row[1], row[2]) for row in self._conn.execute(
-                    "SELECT observation_id,fact_id,sequence FROM heads")}
-                actual_requests = {row[0]: (row[1], row[2]) for row in self._conn.execute(
-                    "SELECT idempotency_key,request_hash,sequence FROM requests")}
                 if actual_heads != expected_heads:
                     errors.append("derived_heads_mismatch")
                 if actual_requests != expected_requests:
                     errors.append("idempotency_records_mismatch")
-                rows = list(self._conn.execute("SELECT sequence,entry_hash FROM entries ORDER BY sequence"))
                 if rows != [(entry["sequence"], entry["entry_hash"]) for entry in entries]:
                     errors.append("stored_entry_index_mismatch")
                 return {"valid": not errors, "errors": errors, "entries": len(entries),
